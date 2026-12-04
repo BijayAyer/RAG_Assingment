@@ -1,4 +1,4 @@
-from langchain_community.Text_splitter import (RecursiveCharacterTextSplitter, CharacterTextSplitter)
+from langchain_text_splitters import CharacterTextSplitter, RecursiveCharacterTextSplitter
 from langchain_core.documents import Document
 
 
