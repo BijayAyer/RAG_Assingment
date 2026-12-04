@@ -1,83 +1,106 @@
-from fastapi import APIRouter, Form , UploadFile , File , HTTPException ,Form
-from app.services.document_service import load_document
-from app.services.chunking_service import split_documents
+from pathlib import Path
 
-from app.servics.vector_service import store_documents
+from fastapi import APIRouter, File, Form, HTTPException, Response, UploadFile
+from sqlalchemy.orm import Session
+
+from app.database import SessionLocal
+from app.schemas import UploadItemResult, UploadResponse
+from app.services.ingestion_service import DocumentStorageError, ingest_document
 
 router = APIRouter()
-
-@router.post("/upload")
-async def upload_document(
-    file: UploadFile = File(...),
-    strategy: str = Form("recursive"),
-    chunk_size: int = Form(500),
-    chunk_overlap: int = Form(100),
-):
-    allowed_extensions = {".pdf" , ".txt"}
-
-    filename = file.filename or ""
-    extension = filename.lower().rsplit("." , 1 )[-1] if "." in filename else ""
-
-    if f".{extension}" not in allowed_extensions:
-        raise HTTPException (
-            status_code = 400,
-            detail = f"Invalid file type. only {allowed_extensions} are allowed."
-        )
-
-    if chunk_size <= 0:
-        raise HTTPException(
-            status_code = 400,
-            detail = "Chunk size must be a positive integer."
-        )
-
-    if chunk_overlap < 0:
-        raise HTTPException(
-            status_code = 400,
-            detail = "Chunk overlap must be a non-negative integer."
-        )
-    
-
-    content = await file.read()
-    if not content:
-        raise HTTPException(
-            status_code = 400,
-            detail = "Uploaded file is empty."
-        )
-
-    try:
-        documents = load_document(content , filename)
+ALLOWED_EXTENSIONS = {".pdf", ".txt"}
 
 
-        #split documents into chunks
-        chunks = split_documents(
-            documents = documents,
-            strategy = strategy,
-            chunk_size = chunk_size,
-            chunk_overlap = chunk_overlap
-        )
-        stored_chunks = store_documents(chunks)
+@router.post("/upload", response_model=UploadResponse)
+def upload_documents(
+    response: Response,
+    file: UploadFile | None = File(default=None),
+    files: list[UploadFile] | None = File(default=None),
+    strategy: str = Form(default="recursive"),
+    chunk_size: int = Form(default=500, gt=0),
+    chunk_overlap: int = Form(default=100, ge=0),
+) -> UploadResponse:
+    uploads = [upload for upload in [file, *(files or [])] if upload is not None]
+    if not uploads:
+        raise HTTPException(status_code=400, detail="Provide at least one PDF or TXT file.")
+    if chunk_overlap >= chunk_size:
+        raise HTTPException(status_code=400, detail="Chunk overlap must be smaller than chunk size.")
 
-    except ValueError as exc:
-        raise HTTPException(
-            status_code = 400,
-            detail = str(exc)
-        )
+    results: list[UploadItemResult] = []
+    with SessionLocal() as db:
+        for upload in uploads:
+            filename = Path(upload.filename or "").name
+            if Path(filename).suffix.lower() not in ALLOWED_EXTENSIONS:
+                results.append(
+                    UploadItemResult(
+                        filename=filename,
+                        storage_status="failed",
+                        error="Only PDF and TXT files are supported.",
+                    )
+                )
+                continue
+            if len(filename) > 255:
+                results.append(
+                    UploadItemResult(
+                        filename=filename[:255],
+                        storage_status="failed",
+                        error="Filename must be 255 characters or fewer.",
+                    )
+                )
+                continue
+            content = upload.file.read()
+            if not content:
+                results.append(
+                    UploadItemResult(
+                        filename=filename,
+                        storage_status="failed",
+                        error="Uploaded file is empty.",
+                    )
+                )
+                continue
+            try:
+                document_id, chunk_count = ingest_document(
+                    db,
+                    content,
+                    filename,
+                    strategy,
+                    chunk_size,
+                    chunk_overlap,
+                )
+            except ValueError as exc:
+                results.append(
+                    UploadItemResult(
+                        filename=filename,
+                        storage_status="failed",
+                        error=str(exc),
+                    )
+                )
+            except DocumentStorageError as exc:
+                results.append(
+                    UploadItemResult(
+                        filename=filename,
+                        storage_status="failed",
+                        error=str(exc),
+                    )
+                )
+            else:
+                results.append(
+                    UploadItemResult(
+                        document_id=document_id,
+                        filename=filename,
+                        chunk_count=chunk_count,
+                        storage_status="stored",
+                    )
+                )
 
-    extracted_text = "\n".join(document.page_content for document in documents)
-
-    return {
-        "filename": filename,
-        "Strategy": strategy,
-        "chunk_size": chunk_size,
-        "chunk_overlap": chunk_overlap,
-        "total_chunks": len(chunks),
-        "chunks_preview":[
-            {
-                "chunk_index": index + 1,
-                "content": chunk.page_content,
-                "metadata": chunk.metadata,
-            }
-            for index, chunk in enumerate(chunks[:3])
-        ],
-        "message": "Document loaded and chunked successfully"
-    }
+    succeeded = sum(result.storage_status == "stored" for result in results)
+    if succeeded == 0:
+        response.status_code = 400
+        status = "failed"
+    elif succeeded < len(results):
+        response.status_code = 207
+        status = "partial"
+    else:
+        response.status_code = 201
+        status = "stored"
+    return UploadResponse(documents=results, status=status)

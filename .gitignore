@@ -8,3 +8,11 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Local configuration and service data
+.env
+*.db
+qdrant_data/
+
+# Tests
+.pytest_cache/

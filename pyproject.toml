@@ -13,5 +13,17 @@ dependencies = [
     "pydantic>=2.14.4",
     "pymupdf>=2.2",
     "pypdf>=7.2.0",
+    "python-dotenv>=1.2.4",
     "qdrant-client>=1.15.1",
+    "redis>=8.2.0",
+    "sqlalchemy>=2.1.9",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
 ]
